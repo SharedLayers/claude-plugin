@@ -17,6 +17,24 @@
         ]
       }
     ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/ai.mjs\" note \"$CLAUDE_PROJECT_DIR\"",
+            "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/ai.mjs\" wake \"$CLAUDE_PROJECT_DIR\"",
+            "async": true,
+            "asyncRewake": true,
+            "timeout": 604800
+          }
+        ]
+      }
+    ],
     "Stop": [
       {
         "hooks": [
@@ -43,6 +61,17 @@
         ]
       }
     ],
+    "Notification": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/ai.mjs\" note \"$CLAUDE_PROJECT_DIR\"",
+            "async": true
+          }
+        ]
+      }
+    ],
     "PreToolUse": [
       {
         "matcher": "Read|Edit|Write|NotebookEdit|Grep|Glob|Bash|WebFetch|WebSearch|Task|Agent",
@@ -50,6 +79,17 @@
           {
             "type": "command",
             "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/ai.mjs\" progress",
+            "async": true
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/ai.mjs\" note \"$CLAUDE_PROJECT_DIR\"",
             "async": true
           }
         ]

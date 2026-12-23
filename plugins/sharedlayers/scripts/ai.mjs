@@ -17,6 +17,8 @@
  *                                              read and write .sharedlayers over a local port
  *   node ai.mjs wake [project]                 the plugin's hooks: keep the session's serve
  *                                              running, and wake Claude with its requests
+ *   node ai.mjs note [project]                 the plugin's hooks: what the session is doing,
+ *                                              and the person writing in it (prompt)
  *   node ai.mjs codex [project]                serve, and run Codex on each request as it comes
  *   node ai.mjs copilot [project]              the same with GitHub Copilot
  *   node ai.mjs cursor [project]               the same with Cursor
@@ -27,7 +29,7 @@
  */
 import { createHash, randomUUID } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
-import { promises as fs, appendFileSync, openSync, closeSync, writeSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { promises as fs, appendFileSync, openSync, closeSync, writeSync, readFileSync, readdirSync, readSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import { basename, dirname, join, sep } from 'node:path';
@@ -395,6 +397,404 @@ function releaseLock() {
 }
 
 /* ------------------------------------------------------------------ */
+/* Which session gets the requests                                     */
+/* ------------------------------------------------------------------ */
+
+/**
+ * One session of a project holds it at a time (the lock above). Until
+ * 2026-12-21 that was whichever session came first, and stayed so: on
+ * Jacek's Mac the comments on Booknow went to a side session four days old
+ * while he wrote in another, and nothing said so anywhere. Now the project
+ * goes to the session the person turned to:
+ *
+ *   - the one they picked last: in the browser's bar (listen.json in the
+ *     folder, written by the bar; a followed worktree's guest passes the
+ *     pick in its folder on, relayPick) or by typing /sharedlayers in it
+ *     (the pick beside the lock). A pick stays until the next one: he works
+ *     in several sessions of one folder at once, and a question asked in a
+ *     new one (2026-12-22, a timesheet) took the comments from the session
+ *     running the app;
+ *   - until anything is picked, or while the one picked is gone, the one
+ *     they last wrote in (the UserPromptSubmit hook, `note`);
+ *   - never one that cannot be reached while another can: a session whose
+ *     turn they interrupted has no hook waiting to wake it (away).
+ *
+ * The sessions compete across the project's group (groupFolders): the
+ * project and the other worktrees of its repository with an AI layer, which
+ * the holder follows (followWorktrees). On Booknow the app's comments land in
+ * booknow-prototypes while the sessions work in marketing; a side session the
+ * desktop app had resumed in booknow-prototypes (2026-12-22) held that folder
+ * by itself, and the person could neither see nor pick past it. Now only the
+ * group's best session holds its folder, and its guests cover the others.
+ *
+ * The holder looks every ROUTE_MS and gives the project up to a session
+ * ranked above it; the waiting listeners take it only in that order. What
+ * each session is doing, and its name, is kept beside the lock by its hooks
+ * (info), for the bar to name the session and the pins to say why a request
+ * waits.
+ */
+const ROUTE_MS = Number(process.env.SHAREDLAYERS_ROUTE_MS) || 1000;
+
+/** The bar's pick, in the folder of the app it is on: { session, at }. */
+const CHOICE_FILE = 'listen.json';
+
+/** A session's id as the hooks are given it, safe in a file name. */
+function sessionIdOf(data) {
+  return String(data?.session_id || 'session').replace(/[^\w-]/g, '').slice(0, 64) || 'session';
+}
+
+/** What a hook was given on stdin: the hook's input as JSON, or nothing (run by hand). */
+async function hookInput() {
+  try {
+    const chunks = [];
+    for await (const c of process.stdin) chunks.push(c);
+    return JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * A session's info, beside its other files: { transcript, state, state_at,
+ * prompt_at }. state is working (a turn going on), blocked (waiting for the
+ * person's OK, a permission prompt) or idle (its turn ended). `project` is
+ * the session's own: a guest's session is in another folder (HOST).
+ */
+function infoPath(session, project = PROJECT) {
+  return join(os.tmpdir(), `sharedlayers-${projectKey(project)}-${session}.info`);
+}
+
+function readInfo(session, project = PROJECT) {
+  try {
+    return JSON.parse(readFileSync(infoPath(session, project), 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function writeInfo(session, change, project = PROJECT) {
+  const next = { ...(readInfo(session, project) || {}), ...change };
+  const temp = `${infoPath(session, project)}.${process.pid}.tmp`;
+  try {
+    writeFileSync(temp, JSON.stringify(next));
+    renameSync(temp, infoPath(session, project));
+  } catch {
+    rmSync(temp, { force: true });
+  }
+  return next;
+}
+
+/** A session's listener: alive and keeping its file fresh. */
+function sessionListening(session, project = PROJECT) {
+  return liveHolder(join(os.tmpdir(), `sharedlayers-${projectKey(project)}-${session}.serve`)) > 0;
+}
+
+/**
+ * The folders whose sessions compete for this project's requests: the
+ * project, the host a guest serves for, and the repository's other worktrees
+ * with an AI layer. Looked up by the serve (lookGroup) and kept here, since
+ * routing looks every second and git is too slow for that.
+ */
+let GROUP = null;
+
+function groupFolders() {
+  return GROUP ?? [PROJECT, ...(HOST && HOST !== PROJECT ? [HOST] : [])];
+}
+
+async function lookGroup() {
+  const found = [PROJECT];
+  if (HOST && HOST !== PROJECT) found.push(HOST);
+  for (const dir of await gitWorktrees()) {
+    if (!found.includes(dir) && await hasAiLayer(dir)) found.push(dir);
+  }
+  GROUP = found;
+}
+
+/** The sessions with a listener in any folder of the group: [{ session, project }]. */
+function groupSessions() {
+  const seen = new Set();
+  const all = [];
+  for (const project of groupFolders()) {
+    for (const session of projectSessions(project)) {
+      if (seen.has(session)) continue;
+      seen.add(session);
+      all.push({ session, project });
+    }
+  }
+  return all;
+}
+
+/** The sessions with a listener in a project now, by id. */
+function projectSessions(project = PROJECT) {
+  const prefix = `sharedlayers-${projectKey(project)}-`;
+  let names = [];
+  try {
+    names = readdirSync(os.tmpdir());
+  } catch { /* none */ }
+  return names
+    .filter((n) => n.startsWith(prefix) && n.endsWith('.serve'))
+    .map((n) => n.slice(prefix.length, -'.serve'.length))
+    .filter((s) => liveHolder(join(os.tmpdir(), `${prefix}${s}.serve`)));
+}
+
+/** The last bytes of a file, as text, or ''. */
+function tailOf(path, bytes) {
+  let fd;
+  try {
+    fd = openSync(path, 'r');
+    const size = statSync(path).size;
+    const from = Math.max(0, size - bytes);
+    const buf = Buffer.alloc(size - from);
+    readSync(fd, buf, 0, buf.length, from);
+    return buf.toString('utf8');
+  } catch {
+    return '';
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+function headOf(path, bytes) {
+  let fd;
+  try {
+    fd = openSync(path, 'r');
+    const buf = Buffer.alloc(bytes);
+    const read = readSync(fd, buf, 0, bytes, 0);
+    return buf.subarray(0, read).toString('utf8');
+  } catch {
+    return '';
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+/** The JSON lines of a piece of a transcript, the cut first one left out. */
+function entriesOf(text) {
+  const out = [];
+  for (const line of text.split('\n')) {
+    if (!line.startsWith('{')) continue;
+    try {
+      out.push(JSON.parse(line));
+    } catch { /* cut */ }
+  }
+  return out;
+}
+
+/** The words of a transcript entry's message. */
+function wordsOf(entry) {
+  const content = entry?.message?.content;
+  if (typeof content === 'string') return content;
+  return Array.isArray(content) ? content.filter((c) => c?.type === 'text').map((c) => c.text).join(' ') : '';
+}
+
+/**
+ * Prompts the person did not type: a side session's brief from the session
+ * that started it, and the desktop app's own events, which come as tags.
+ */
+function typedByPerson(prompt) {
+  const text = String(prompt ?? '').trimStart();
+  return !!text && !text.startsWith('<') && !text.startsWith('Task (from the session that started this one)');
+}
+
+/**
+ * A session's name: its title as the Claude desktop app shows it, which the
+ * app keeps in the transcript (custom-title), so the bar and the app's
+ * sidebar say the same; else the first thing the person wrote in it.
+ * Looked at again after a while, as titles change.
+ */
+const sessionNames = new Map();
+function nameOf(session, info) {
+  const known = sessionNames.get(session);
+  if (known && Date.now() - known.at < 15_000) return known.name;
+  let name = null;
+  const transcript = info?.transcript;
+  if (transcript) {
+    const titles = entriesOf(tailOf(transcript, 256 * 1024)).filter((e) => e.type === 'custom-title' && e.customTitle);
+    name = titles.length ? titles[titles.length - 1].customTitle : null;
+    if (!name) {
+      const first = entriesOf(headOf(transcript, 128 * 1024)).find((e) => e.type === 'user' && !e.isMeta && typedByPerson(wordsOf(e)));
+      if (first) name = oneLine(wordsOf(first), 60);
+    }
+  }
+  name ||= known?.name ?? null;
+  sessionNames.set(session, { name, at: Date.now() });
+  return name;
+}
+
+/**
+ * Whether a session cannot be woken now: its turn was stopped by the person
+ * (Claude Code runs no Stop hook then, so no wait was started after it) and
+ * no wait of its hooks is running. Its transcript ends with the interruption.
+ */
+const aways = new Map();
+function isAway(session, info, project = PROJECT) {
+  if (info?.state !== 'working') return false;
+  if (liveHolder(join(os.tmpdir(), `sharedlayers-${projectKey(project)}-${session}.waiter`), WAITER_STALE_MS)) return false;
+  const known = aways.get(session);
+  if (known && Date.now() - known.at < 3000) return known.away;
+  let away = false;
+  if (info.transcript) {
+    const turns = entriesOf(tailOf(info.transcript, 64 * 1024)).filter((e) => e.type === 'user' || e.type === 'assistant');
+    const last = turns[turns.length - 1];
+    away = !!last && last.type === 'user' && /^\[Request interrupted by user/.test(wordsOf(last).trim());
+  }
+  aways.set(session, { away, at: Date.now() });
+  return away;
+}
+
+/** What a session is doing, as the bar says it: working, blocked, idle or away. */
+function stateOf(session, info, project = PROJECT) {
+  if (isAway(session, info, project)) return 'away';
+  return ['working', 'blocked', 'idle'].includes(info?.state) ? info.state : 'idle';
+}
+
+/** A pick as the bar or /sharedlayers writes it, when it names a session: { session, at }. */
+function readPick(path) {
+  try {
+    const data = JSON.parse(readFileSync(path, 'utf8'));
+    const at = Date.parse(data?.at);
+    return typeof data?.session === 'string' && Number.isFinite(at) ? { session: data.session, at } : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The project's picks made outside its folder, beside its lock: /sharedlayers
+ * typed in a session, and the bar's on an app served from a followed
+ * worktree, passed on by that worktree's guest.
+ */
+function pickPath(project = PROJECT) {
+  return join(os.tmpdir(), `sharedlayers-${projectKey(project)}.pick`);
+}
+
+function writePick(session, at, project = PROJECT) {
+  const temp = `${pickPath(project)}.${process.pid}.tmp`;
+  try {
+    writeFileSync(temp, JSON.stringify({ session, at: new Date(at).toISOString() }));
+    renameSync(temp, pickPath(project));
+  } catch {
+    rmSync(temp, { force: true });
+  }
+}
+
+/** The person's last pick for this project's group, wherever they made it. */
+function currentPick() {
+  const picks = groupFolders()
+    .flatMap((dir) => [readPick(join(dir, FOLDER, CHOICE_FILE)), readPick(pickPath(dir))])
+    .filter(Boolean);
+  return picks.sort((a, b) => b.at - a.at)[0] ?? null;
+}
+
+/** A guest passes the bar's pick in its folder on to its host's project. */
+function relayPick(host) {
+  const here = readPick(join(ROOT, CHOICE_FILE));
+  if (here && here.at > (readPick(pickPath(host))?.at ?? 0)) writePick(here.session, here.at, host);
+}
+
+/** Above any time a session was written in: the one picked outranks them all. */
+const PICKED = 1e15;
+
+/**
+ * The sessions of this project in the order they should hold it: the best
+ * reachable one, and where `mine` stands. A session's rank is when the
+ * person last wrote in it; the one they picked last ranks above all.
+ */
+function routeNow(mine) {
+  const pick = currentPick();
+  const all = groupSessions().map(({ session, project }) => {
+    const info = readInfo(session, project) || {};
+    const rank = pick?.session === session ? PICKED + pick.at : Date.parse(info.prompt_at) || 0;
+    return { session, rank, away: isAway(session, info, project) };
+  });
+  const best = all.filter((s) => !s.away).sort((a, b) => b.rank - a.rank)[0] ?? null;
+  return { best, mine: all.find((s) => s.session === mine) ?? { session: mine, rank: 0, away: false } };
+}
+
+/** Whether a holding session should give the project up now. */
+function shouldHandOver({ best, mine }) {
+  return !!best && best.session !== mine.session && (mine.away || best.rank > mine.rank);
+}
+
+/** Whether a waiting session may take the project when it is free. */
+function mayTake({ best, mine }) {
+  return !best || best.session === mine.session || (!mine.away && best.rank <= mine.rank);
+}
+
+/**
+ * Which session each request went to: { [comment id]: { session, key, at } },
+ * beside the lock. A request already handed to a session that is still
+ * there stays with it when another takes the project, and is passed on
+ * again only if that session goes; the bar shows whom it waits for.
+ */
+function handedPath(project = PROJECT) {
+  return join(os.tmpdir(), `sharedlayers-${projectKey(project)}.handed`);
+}
+
+function readHanded(project = PROJECT) {
+  try {
+    return JSON.parse(readFileSync(handedPath(project), 'utf8')) || {};
+  } catch {
+    return {};
+  }
+}
+
+function writeHanded(all, project = PROJECT) {
+  const week = Date.now() - 7 * 24 * 3600_000;
+  for (const [id, h] of Object.entries(all)) if (!(Date.parse(h?.at) > week)) delete all[id];
+  const temp = `${handedPath(project)}.${process.pid}.tmp`;
+  try {
+    writeFileSync(temp, JSON.stringify(all));
+    renameSync(temp, handedPath(project));
+  } catch {
+    rmSync(temp, { force: true });
+  }
+}
+
+function markHanded(id, key, session, project = PROJECT) {
+  const all = readHanded();
+  all[id] = { session, ...(project !== PROJECT ? { project } : {}), key, at: new Date().toISOString() };
+  writeHanded(all);
+}
+
+/**
+ * The lines this session's hook has not handed to Claude yet, taken back
+ * when it gives the project up: the next holder passes those requests on.
+ * Their keys leave `said`, so this one passes them on again if it holds the
+ * project again. Lines its followed worktrees queued are taken back too.
+ */
+function takeBackUndelivered(session, said, folders = []) {
+  const queue = sessionFile(session, 'queue');
+  const offsetFile = sessionFile(session, 'offset');
+  let all;
+  try {
+    all = readFileSync(queue);
+  } catch {
+    return [];
+  }
+  let from = 0;
+  try {
+    from = Number(readFileSync(offsetFile, 'utf8')) || 0;
+  } catch { /* none handed over yet */ }
+  if (all.length <= from) return [];
+  writeFileSync(offsetFile, String(all.length));
+  const ids = [...all.subarray(from).toString('utf8').matchAll(/request (\S+) on /g)].map((m) => m[1]);
+  for (const key of [...said]) if (ids.some((id) => key.startsWith(`${id}:`))) said.delete(key);
+  for (const project of [PROJECT, ...folders]) {
+    const handed = readHanded(project);
+    let changed = false;
+    for (const id of ids) {
+      if (handed[id]?.session === session) {
+        delete handed[id];
+        changed = true;
+      }
+    }
+    if (changed) writeHanded(handed, project);
+  }
+  return ids;
+}
+
+/* ------------------------------------------------------------------ */
 /* Passing requests on                                                 */
 /* ------------------------------------------------------------------ */
 
@@ -402,24 +802,37 @@ function releaseLock() {
  * Looks at the AI layers every second and prints each request that is news
  * (through `emit`, `serve`'s for a Claude Code session), or hands it to
  * `onNews` (`codex`, `copilot`) instead.
+ *
+ * With `session` (serve's), a request already handed to another session
+ * that is still there is that session's (handed); one handed to a session
+ * that is gone is taken over, as unfinished.
  */
 async function watch({
   hint = null, note = null, announce = true, onNews = null, said = new Set(), until = null,
-  emit = (text) => process.stdout.write(text),
+  emit = (text) => process.stdout.write(text), session = null,
 } = {}) {
   let first = true;
   let hinted = false;
   for (;;) {
     // Given up (serve, once another holds the project): what was said stays said.
     if (until?.()) return;
+    const handed = session ? readHanded() : null;
+    const elsewhere = (h) => !!h && h.session !== session && sessionListening(h.session, h.project);
+    const orphaned = (h) => !!h && h.session !== session && !sessionListening(h.session, h.project);
     for (const { layer } of await aiLayers()) {
       for (const comment of layer.comments) {
         if (typeof comment?.id !== 'string') continue;
         const status = statusOf(comment);
-        // Taken already, by you or another listener, is news only the first
-        // time round: something left unfinished when the last listener stopped.
-        const news = status === 'sent' || (first && status === 'working');
         const key = newsKey(comment);
+        const h = handed?.[comment.id];
+        // Taken already, by you or another listener, is news only the first
+        // time round: something left unfinished when the last listener
+        // stopped. Or, with sessions, when the session it was handed to is gone.
+        let news = status === 'sent' || (first && status === 'working');
+        if (handed) {
+          if (status === 'working') news = !elsewhere(h) && (first || orphaned(h));
+          else if (status === 'sent' && elsewhere(h) && h.key === key) news = false;
+        }
         if (!news || said.has(key) || !settled(comment)) continue;
         said.add(key);
         if (onNews) {
@@ -427,7 +840,7 @@ async function watch({
           continue;
         }
         const line = requestLine(comment, status);
-        emit(`${line}${note ? ` ${note}` : ''}${hint && !hinted ? ` ${hint}` : ''}\n`);
+        emit(`${line}${note ? ` ${note}` : ''}${hint && !hinted ? ` ${hint}` : ''}\n`, comment, key);
         hinted = true;
       }
     }
@@ -439,7 +852,12 @@ async function watch({
   }
 }
 
-async function beat() {
+/**
+ * agent.json, every few seconds while this holds the project. With
+ * `sessions` (serve's), also which session the requests go to, the
+ * project's other sessions to pick from, and the open requests by session.
+ */
+async function beat(sessions = null) {
   const now = new Date().toISOString();
   const held = (await readJson(AGENT)) || {};
   const mine = held.pid === process.pid;
@@ -448,7 +866,32 @@ async function beat() {
     pid: process.pid,
     started_at: mine ? held.started_at : now,
     seen_at: now,
+    ...(sessions ? sessions() : {}),
   }, null, 2)}\n`).catch(() => {});
+}
+
+/**
+ * What the bar is told about the sessions (beat): `session`, the one
+ * holding the project; `sessions`, each of the project's with its name and
+ * what it is doing, the holder first, then the most recently busy;
+ * `requests`, the session each open request went to.
+ */
+function sessionsNow(holder, holderProject, others) {
+  const byId = new Map([[holder, holderProject], ...others.map(({ session, project }) => [session, project])]);
+  const list = [...byId].filter(([id]) => id).map(([id, project]) => {
+    const info = readInfo(id, project) || {};
+    return {
+      id,
+      name: nameOf(id, info),
+      state: stateOf(id, info, project),
+      active_at: info.prompt_at || info.state_at || null,
+    };
+  });
+  // The one listening first, then the one the person was busy with last.
+  list.sort((a, b) => (a.id === holder ? -1 : b.id === holder ? 1 : String(b.active_at || '').localeCompare(String(a.active_at || ''))));
+  const requests = {};
+  for (const [id, h] of Object.entries(readHanded())) requests[id] = h.session;
+  return { session: holder, sessions: list, requests };
 }
 
 /** Shells a hook's command may run through on its way from Claude Code. */
@@ -572,9 +1015,13 @@ async function listen() {
     process.stdout.write('SharedLayers is already listening in this project (the Claude Code plugin, or another session). Nothing to start.\n');
     return;
   }
-  onStop(dropBeat);
-  await beat();
-  setInterval(() => void beat(), BEAT_MS);
+  let lastBeat = beat();
+  onStop(async () => {
+    await lastBeat;
+    await dropBeat();
+  });
+  await lastBeat;
+  setInterval(() => { lastBeat = beat(); }, BEAT_MS);
   await watch();
 }
 
@@ -851,7 +1298,7 @@ async function serve(project, { owner = null, session = null, guest = null, host
     process.on('exit', () => {
       const named = readPid(mine);
       if (named && named !== process.pid && alive(named)) return;
-      for (const kind of ['queue', 'offset', 'folders']) rmSync(sessionFile(session, kind), { force: true });
+      for (const kind of ['queue', 'offset', 'folders', 'info']) rmSync(sessionFile(session, kind), { force: true });
       if (named === process.pid) rmSync(mine, { force: true });
     });
   }
@@ -864,20 +1311,62 @@ async function serve(project, { owner = null, session = null, guest = null, host
     ? `(in ${PROJECT}, another worktree of this project: change the code there, and answer with node "${join(ROOT, 'ai.mjs')}" working, show, done or ask)`
     : null;
   const hint = `(SharedLayers: how to handle it is in ${guest ? join(ROOT, 'AI.md') : '.sharedlayers/AI.md'})`;
+
+  // Which of the project's sessions should hold it (routeNow), looked at
+  // again every ROUTE_MS. A guest is its session's in another folder, and
+  // gives way to any session opened there (projectWanted) instead.
+  const own = Boolean(session) && !guest;
+  if (session) {
+    await lookGroup().catch(() => {});
+    setInterval(() => { lookGroup().catch(() => {}); }, FOLLOW_MS);
+  }
+  let route = { best: null, mine: { session, rank: 0, away: false } };
+  const lookRoute = () => {
+    try {
+      route = routeNow(session);
+    } catch { /* the next look */ }
+  };
+  if (own) {
+    lookRoute();
+    setInterval(lookRoute, ROUTE_MS);
+  } else if (guest && HOST) {
+    setInterval(() => {
+      try {
+        relayPick(HOST);
+      } catch { /* the next look */ }
+    }, ROUTE_MS);
+  }
+  const handOver = () => own && shouldHandOver(route);
+  // A guest's session is its host's, kept beside the host's project.
+  const sessionHome = guest && HOST ? HOST : PROJECT;
+  // A guest's bar lists its host's sessions: the person picks among those.
+  const describe = session ? () => sessionsNow(session, sessionHome, groupSessions()) : null;
+
   for (;;) {
-    const held = await hold({ guest: Boolean(guest) });
-    const unfollow = !guest && session && queue ? followWorktrees({ owner, session, queue }) : null;
+    const held = await hold({ guest: Boolean(guest), mayTake: own ? () => mayTake(route) : null, describe });
+    const unfollow = own && queue ? followWorktrees({ owner, session, queue }) : null;
     await watch({
       hint,
       note,
       said,
+      session,
       announce: false,
-      until: () => lockLost() || (Boolean(guest) && projectWanted()),
-      emit: (text) => {
+      until: () => lockLost() || (Boolean(guest) && projectWanted()) || handOver(),
+      emit: (text, comment, key) => {
         process.stdout.write(text);
         if (queue) appendFileSync(queue, text);
+        if (session && comment) markHanded(comment.id, key, session, sessionHome);
       },
     });
+    // Given up to a session the person turned to since: what this one's
+    // hook has not handed to Claude yet goes there instead.
+    if (handOver()) {
+      let folders = [];
+      try {
+        folders = JSON.parse(readFileSync(sessionFile(session, 'folders'), 'utf8'));
+      } catch { /* none followed */ }
+      takeBackUndelivered(session, said, Array.isArray(folders) ? folders : []);
+    }
     unfollow?.();
     await held.release();
     // A guest gives the folder up for good: to the session working in it.
@@ -947,7 +1436,8 @@ function followWorktrees({ owner, session, queue }) {
       const child = guests.get(dir);
       if (child && child.exitCode === null && child.signalCode === null) continue;
       if (liveHolder(lockPathOf(dir))) continue;
-      const args = [fileURLToPath(import.meta.url), 'serve', dir, '--guest', String(process.pid), '--host', PROJECT, '--queue', queue];
+      // --session: the guest's requests are this session's, named so in the bar.
+      const args = [fileURLToPath(import.meta.url), 'serve', dir, '--guest', String(process.pid), '--host', PROJECT, '--queue', queue, '--session', session];
       if (owner) args.push('--owner', String(owner));
       guests.set(dir, spawn(process.execPath, args, { stdio: 'ignore', windowsHide: true }));
     }
@@ -989,17 +1479,21 @@ function followWorktrees({ owner, session, queue }) {
  * one waiting already ends at once.
  */
 async function wake(project) {
-  let data = {};
-  try {
-    const chunks = [];
-    for await (const c of process.stdin) chunks.push(c);
-    data = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
-  } catch { /* no input: by hand */ }
+  const data = await hookInput();
   useProject(project || process.env.CLAUDE_PROJECT_DIR || data.cwd || process.cwd());
-  const session = String(data.session_id || 'session').replace(/[^\w-]/g, '').slice(0, 64) || 'session';
+  const session = sessionIdOf(data);
   // The Claude Code process of its session: the hook's parent, or above the
   // shell that ran it on Windows.
   const owner = await sessionOwner();
+
+  // What the session is doing, for the bar: its turn ended (Stop), or it
+  // opened. A compaction starts it again in the middle of a turn: still working.
+  const event = data.hook_event_name;
+  const ended = event === 'Stop' || event === 'StopFailure' || (event === 'SessionStart' && data.source !== 'compact');
+  writeInfo(session, {
+    ...(data.transcript_path ? { transcript: data.transcript_path } : {}),
+    ...(ended ? { state: 'idle', state_at: new Date().toISOString() } : {}),
+  });
 
   // A hook run just after the computer woke (a turn that failed while the
   // network was still down ends with StopFailure) finds every file stale for
@@ -1039,6 +1533,8 @@ async function wake(project) {
       }
     } catch { /* nothing queued yet */ }
     if (text.trim()) {
+      // Claude wakes with them: a turn of its own.
+      writeInfo(session, { state: 'working', state_at: new Date().toISOString() });
       process.stderr.write(text);
       process.exit(2);
     }
@@ -1049,13 +1545,17 @@ async function wake(project) {
 /**
  * Takes the project, waiting while another listener has it, then opens the
  * port and keeps the heartbeat going until stopped or released. A `guest`
- * (followWorktrees) does not take a folder a listener of its own wants.
+ * (followWorktrees) does not take a folder a listener of its own wants, and
+ * a session's listener takes it only when `mayTake` says it is its turn
+ * (routeNow). `describe` adds the sessions to the heartbeat.
  */
-async function hold({ waiting = null, guest = false } = {}) {
-  const retry = Number(process.env.SHAREDLAYERS_LOCK_MS) || 5000;
+async function hold({ waiting = null, guest = false, mayTake: turn = null, describe = null } = {}) {
+  const retry = Number(process.env.SHAREDLAYERS_LOCK_MS) || 1000;
   for (let told = false; ; told = true) {
-    if (!(guest && projectWanted()) && await takeLock()) break;
-    if (!guest) wantProject();
+    if (!(guest && projectWanted()) && (!turn || turn()) && await takeLock()) break;
+    // Only one that may take it asks a guest to give it up: a session of the
+    // group that is not its best leaves the folder to the best one's guest.
+    if (!guest && (!turn || turn())) wantProject();
     if (!told) waiting?.();
     await new Promise((r) => setTimeout(r, retry));
   }
@@ -1067,13 +1567,17 @@ async function hold({ waiting = null, guest = false } = {}) {
   }
   // The heartbeat only where there is a folder already: no .sharedlayers is
   // made in a project that never had a comment.
-  const beating = setInterval(() => {
-    fs.stat(ROOT).then(() => beat(), () => {});
-  }, BEAT_MS);
+  // The last one is awaited before agent.json goes: one still being written
+  // would put it back after this listener has stopped.
+  let lastBeat = Promise.resolve();
+  const beatNow = () => (lastBeat = fs.stat(ROOT).then(() => beat(describe), () => {}));
+  void beatNow();
+  const beating = setInterval(beatNow, BEAT_MS);
   const release = async () => {
     clearInterval(beating);
     server.close();
     server.closeAllConnections?.();
+    await lastBeat;
     await dropBeat();
     releaseLock();
   };
@@ -1104,8 +1608,10 @@ async function context(project) {
   const lines = [];
   if (ai) {
     lines.push('This project has a SharedLayers AI layer: the person comments on the running app in their browser, '
-      + 'and each comment reaches you as a line from the SharedLayers plugin ("New request <id> …"). You are listening '
-      + 'already; do not start another watch. Handle each request as .sharedlayers/AI.md says: '
+      + 'and each comment reaches one Claude Code session of this project as a line from the SharedLayers plugin '
+      + '("New request <id> …"): the session the person picked (in the browser, or by typing /sharedlayers in it), else the one they last wrote in. '
+      + 'The plugin listens for you; never start a watch or a listener of your own, even when no line comes '
+      + '(they go to another session then; /sharedlayers in a session sends them there). Handle each request as .sharedlayers/AI.md says: '
       + 'node .sharedlayers/ai.mjs working <id>, then show <id>, make the change, then done <id> "<what changed>" or ask <id> "<question>".');
   }
   // The other worktrees the listener follows (followWorktrees).
@@ -1129,6 +1635,51 @@ async function context(project) {
   process.stdout.write(`${JSON.stringify({
     hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: lines.join('\n\n') },
   })}\n`);
+}
+
+/** The plugin's command that sends the browser's comments to the session it is typed in. */
+const LISTEN_COMMAND = /^\/(sharedlayers:)?sharedlayers\b/;
+
+/**
+ * The plugin's hooks on UserPromptSubmit, Notification and PostToolUse:
+ * what the session is doing, for the bar and the pins (info). A prompt the
+ * person typed also makes this the session that gets the requests (its
+ * prompt_at ranks it first, routeNow); for /sharedlayers, Claude is told so,
+ * to say it. Quiet and quick otherwise: it runs before every prompt.
+ */
+async function note(project) {
+  const data = await hookInput();
+  useProject(project || process.env.CLAUDE_PROJECT_DIR || data.cwd || process.cwd());
+  const session = sessionIdOf(data);
+  const now = new Date().toISOString();
+  const where = data.transcript_path ? { transcript: data.transcript_path } : {};
+  const event = data.hook_event_name;
+  if (event === 'UserPromptSubmit') {
+    const typed = typedByPerson(data.prompt);
+    writeInfo(session, { ...where, state: 'working', state_at: now, ...(typed ? { prompt_at: now } : {}) });
+    if (!LISTEN_COMMAND.test(String(data.prompt ?? '').trim())) return;
+    writePick(session, Date.now());
+    const ai = (await allLayers()).some(({ layer }) => layer.workflow_type === 'ai');
+    const said = ai
+      ? `SharedLayers: from now on, the comments the person leaves on ${basename(PROJECT)} in the browser come to this session. `
+        + 'They stay here until the person picks another session: in the browser, or by typing /sharedlayers there.'
+      : `SharedLayers: ${basename(PROJECT)} has no AI layer yet. Comments come to this session once the person makes one in the browser `
+        + '(New layer, AI, on the app running locally).';
+    process.stdout.write(`${JSON.stringify({ hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: said } })}\n`);
+    return;
+  }
+  if (event === 'Notification') {
+    // Waiting for the person's OK: a permission prompt, or a question from a tool.
+    const type = String(data.notification_type || '');
+    const waits = type === 'permission_prompt' || type === 'elicitation_dialog'
+      || (!type && /permission|approv/i.test(String(data.message || '')));
+    if (waits) writeInfo(session, { ...where, state: 'blocked', state_at: now });
+    return;
+  }
+  if (event === 'PostToolUse' || event === 'PostToolUseFailure') {
+    // A tool ran: whatever it waited for was answered.
+    if (readInfo(session)?.state !== 'working') writeInfo(session, { ...where, state: 'working', state_at: now });
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -1709,6 +2260,7 @@ try {
     case 'listen': await listen(); break;
     case 'serve': await serve(ref, serveOptions(words)); break;
     case 'wake': await wake(ref); break;
+    case 'note': await note(ref).catch(() => {}); break;
     case 'codex': await runAgent('codex', ref); break;
     case 'copilot': await runAgent('copilot', ref); break;
     case 'cursor': await runAgent('cursor', ref); break;

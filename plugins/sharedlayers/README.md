@@ -21,6 +21,16 @@ More at [sharedlayers.com/docs/ai-layers](https://sharedlayers.com/docs/ai-layer
   terminal and in the desktop app). After each of Claude's turns, a Stop hook
   starts the next wait. It keeps going while the session sits idle and while
   the computer sleeps.
+- **One session at a time gets the comments**: the one you picked, else the
+  one you last wrote in. The bar in the browser names the session that gets
+  them, and its settings list the project's sessions to pick one;
+  `/sharedlayers` in a session picks it too, and says so. A picked session
+  keeps them while you write in others, until you pick again. Until you
+  pick, writing in a session (`UserPromptSubmit`) sends them there. A session
+  whose turn you stopped gives way to another until it can be woken again.
+- **What each session is doing**, for the bar: working, waiting for your OK
+  (a permission prompt, from the `Notification` hook), or idle. A comment no
+  session took for a while says why beside its pin.
 - **Other worktrees too**: when the app you comment on runs from another git
   worktree of the project, one with an AI layer of its own, the listener
   listens there as well, and its lines say which folder the request is in. A
