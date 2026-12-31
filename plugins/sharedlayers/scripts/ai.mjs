@@ -605,7 +605,9 @@ function typedByPerson(prompt) {
 const sessionNames = new Map();
 function nameOf(session, info) {
   const known = sessionNames.get(session);
-  if (known && Date.now() - known.at < 15_000) return known.name;
+  // Only a name is kept: a session is first seen before its first prompt, and
+  // "none yet" kept as long left it unnamed in the bar for 15 seconds after.
+  if (known?.name && Date.now() - known.at < 15_000) return known.name;
   let name = null;
   const transcript = info?.transcript;
   if (transcript) {
